@@ -51,12 +51,45 @@ The CSV contains 13 columns (624 total cells including header — well within Go
 5. *(Recommended)* Style pins by category: click **Uniform style** → **Group places by** → **Category**.
 6. View the map anytime in Google Maps (web or mobile) under **You → Maps**.
 
-## Validating the CSV
+## Anomaly Report for Manual Visual Check
 
-Run the included stdlib-only validator script to verify encoding, RFC 4180 compliance, Google My Maps limits, coordinate bounds, duplicate pin detection, and URL syntax:
+[`anomaly.csv`](anomaly.csv) records **19 venues** from the 47-venue dataset that warrant manual visual verification on Google Maps (the remaining 28 venues have exact building-level `号` GSI matches, unique coordinates, and regular `Open` status):
+
+| Severity | Count | What Is Flagged |
+| --- | ---: | --- |
+| `High` | 5 | Source address format override (`Jazz Bar VENUS`: `2 Chome-2-27 Otamachi` → canonical `太田町2-27`), GSI block-centroid fallback (`MOON JAZZ CAFE`), and block-only (`番`) source addresses (`Jazz BIGBOY`, `Jazz Olympus!`, `Chigusa (Temporary)`) |
+| `Medium` | 8 | Co-located Takadanobaba building pair (`Gate One` + `Takadanobaba Bar Stereo` with `+0.00003°` east pin offset) and 6 venues where GSI dropped the sub-lot (`-N`) to parent lot (`番地`) precision |
+| `Low` | 6 | Yokohama lot-only (`番地`) addresses without sub-lot numbers and `Time Out` (`Open (Verify Hours)`) |
+
+Each row in `anomaly.csv` includes `Row`, `Name`, `City`, `Ward`, `Severity`, `Anomaly_Type`, `Address`, `JP_Query`, `GSI_Match_Title`, `GSI_Precision`, `Latitude`, `Longitude`, a direct clickable `Google_Maps_URL`, and `Details`. Because `anomaly.csv` is also Google My Maps–compatible, you can either inspect rows in a spreadsheet via `Google_Maps_URL` or import `anomaly.csv` as a dedicated review layer in Google My Maps.
+
+## Archived Scripts
+
+All Python 3 (stdlib-only) scripts used to produce and verify this dataset are archived under [`scripts/`](scripts/):
+
+### 1. GSI Geocoder & Anomaly Detector (`scripts/geocode_gsi.py`)
+
+Reproducibly geocodes `tokyo_yokohama_jazz_kissa-v3.csv` against Japan's official GSI Address Search API (`msearch.gsi.go.jp`), applies the co-located longitude offset for `Takadanobaba Bar Stereo`, updates the CSV atomically, and generates `anomaly.csv`:
+
+```bash
+# Live re-geocode and regenerate anomaly.csv
+.venv/bin/python scripts/geocode_gsi.py
+
+# Dry-run without modifying files
+.venv/bin/python scripts/geocode_gsi.py --dry-run
+
+# Save raw GSI responses once, then re-run offline from cache
+.venv/bin/python scripts/geocode_gsi.py --save-cache-json /tmp/gsi_cache.json
+.venv/bin/python scripts/geocode_gsi.py --from-cache-json /tmp/gsi_cache.json --anomaly-only
+```
+
+### 2. Google My Maps CSV Validator (`scripts/validate_gmaps_csv.py`)
+
+Verifies UTF-8 encoding (no BOM), RFC 4180 structure, Google My Maps row/column/cell/size limits, header safety, coordinate bounds, overlapping pin separation, required fields, and URL syntax:
 
 ```bash
 .venv/bin/python scripts/validate_gmaps_csv.py tokyo_yokohama_jazz_kissa-v3.csv
+.venv/bin/python scripts/validate_gmaps_csv.py anomaly.csv
 ```
 
 Or with any Python 3.10+ interpreter:
