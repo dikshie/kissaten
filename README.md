@@ -4,7 +4,9 @@ Curated directory of **47 jazz kissa (ジャズ喫茶)** listening cafes, bars, 
 
 ## Dataset Overview
 
-- **File**: [`tokyo_yokohama_jazz_kissa-v3.csv`](tokyo_yokohama_jazz_kissa-v3.csv)
+- **CSV Dataset**: [`tokyo_yokohama_jazz_kissa-v3.csv`](tokyo_yokohama_jazz_kissa-v3.csv) (Google My Maps–ready WGS84 CSV)
+- **Markdown Directory**: [`tokyo_yokohama_jazz_kissa.md`](tokyo_yokohama_jazz_kissa.md) (human-readable categorized tables with clickable website links, Google Maps coordinate pins, and etiquette notes)
+- **Anomaly Report**: [`anomaly.csv`](anomaly.csv) (19 pins flagged for manual visual check)
 - **Encoding**: UTF-8 (no BOM), LF line endings, RFC 4180 CSV
 - **Coverage**: 47 venues total — **31 in Tokyo (23-ku)** across 11 wards and **16 in Yokohama** across 5 wards
 - **Coordinates**: Verified WGS84 decimal `Latitude` and `Longitude` (6 decimal places, ~0.11 m precision) geocoded via Japan's official Geospatial Information Authority (GSI) Address Search API (`msearch.gsi.go.jp`)
@@ -99,3 +101,15 @@ python3 scripts/validate_gmaps_csv.py tokyo_yokohama_jazz_kissa-v3.csv
 ```
 
 Use `--global-bounds` to reuse the validator on CSV files outside Tokyo/Yokohama, and `--min-pin-distance METERS` (default `1.0`) to adjust the minimum separation threshold for overlapping pins.
+
+### 3. Markdown Directory Generator (`scripts/generate_markdown.py`)
+
+Generates [`tokyo_yokohama_jazz_kissa.md`](tokyo_yokohama_jazz_kissa.md) deterministically from `tokyo_yokohama_jazz_kissa-v3.csv` with a Table of Contents, clickable website links, Google Maps coordinate pins, and dynamic summary counts:
+
+```bash
+# Regenerate tokyo_yokohama_jazz_kissa.md
+.venv/bin/python scripts/generate_markdown.py
+
+# Verify tokyo_yokohama_jazz_kissa.md matches the CSV byte-for-byte
+.venv/bin/python scripts/generate_markdown.py --check
+```
