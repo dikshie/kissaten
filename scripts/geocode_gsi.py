@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -37,6 +38,10 @@ GSI_API_URL = "https://msearch.gsi.go.jp/address-search/AddressSearch"
 USER_AGENT = "kissaten-gsi-geocoder/1.0"
 DEFAULT_DELAY_S = 0.15
 DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_RETRIES = 2
+DEFAULT_BACKOFF_S = 0.5
+EARTH_RADIUS_M = 6_371_000.0
+COORD_DIFF_TOLERANCE_DEG = 1e-6
 
 OUTPUT_FIELDNAMES = (
     "Name",
@@ -144,9 +149,11 @@ JP_ADDRESSES: dict[str, str] = {
 }
 
 # Canonical Japanese query overrides when the raw source CSV address triggers
-# a coarse fallback in GSI. Always logged to anomaly.csv for manual review.
-JP_ADDRESS_OVERRIDES: dict[str, tuple[str, str]] = {
+# a coarse fallback in GSI. Tuple: (trigger_address_substring, canonical_jp, reason).
+# Logged to anomaly.csv whenever the source CSV still contains trigger_address_substring.
+JP_ADDRESS_OVERRIDES: dict[str, tuple[str, str, str]] = {
     "Jazz Bar VENUS": (
+        "2 Chome-2-27",
         "神奈川県横浜市中区太田町2-27",
         (
             "Source CSV address '2 Chome-2-27 Otamachi' repeats chome '2'; raw query "
@@ -174,6 +181,7 @@ COORDINATE_OFFSETS: dict[str, tuple[float, float, str]] = {
 FULLWIDTH_TO_ASCII = str.maketrans("０１２３４５６７８９", "0123456789")
 KANJI_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 KANJI_CHOME_RE = re.compile(r"([一二三四五六七八九十]+)丁目")
+SUBLOT_BANCHI_RE = re.compile(r"番地[０-９0-9]+$")
 
 
 @dataclass
@@ -197,6 +205,9 @@ class GeocodeMatch:
     candidate_count: int
     override_reason: str | None = None
     offset_reason: str | None = None
+    existing_lat: float | None = None
+    existing_lon: float | None = None
+    existing_coord_error: str | None = None
 
 
 @dataclass
@@ -260,6 +271,8 @@ def classify_gsi_precision(gsi_title: str) -> str:
     """Classify the spatial granularity of a GSI Address Search title."""
     if gsi_title.endswith("号"):
         return "building_go"
+    if SUBLOT_BANCHI_RE.search(gsi_title):
+        return "lot_banchi_sub"
     if gsi_title.endswith("番地"):
         return "lot_banchi"
     if gsi_title.endswith("番"):
@@ -267,6 +280,19 @@ def classify_gsi_precision(gsi_title: str) -> str:
     if gsi_title.endswith("丁目"):
         return "chome"
     return "other"
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in meters between two WGS84 points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    return 2.0 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
 
 
 def extract_address_numbers(address_text: str) -> list[str]:
@@ -294,16 +320,40 @@ def expected_jp_prefix(city: str, ward: str) -> str | None:
     return None
 
 
-def query_gsi(jp_addr: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> list[dict[str, Any]]:
+def query_gsi(
+    jp_addr: str,
+    *,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    retries: int = DEFAULT_RETRIES,
+    backoff_s: float = DEFAULT_BACKOFF_S,
+) -> list[dict[str, Any]]:
     """Query Japan's GSI Address Search API and return parsed GeoJSON features."""
     url = f"{GSI_API_URL}?{urllib.parse.urlencode({'q': jp_addr})}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = resp.read().decode("utf-8")
-    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"GSI API request failed for {jp_addr!r}: {exc}") from exc
+    payload: str | None = None
+    max_attempts = retries + 1
+    for attempt in range(max_attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                payload = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code in {429, 500, 502, 503, 504}
+            if retryable and attempt + 1 < max_attempts:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (2**attempt))
+                continue
+            raise RuntimeError(f"GSI API request failed for {jp_addr!r}: {exc}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt + 1 < max_attempts:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (2**attempt))
+                continue
+            raise RuntimeError(f"GSI API request failed for {jp_addr!r}: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"GSI API returned non-UTF-8 response for {jp_addr!r}: {exc}") from exc
 
+    assert payload is not None
     try:
         data = json.loads(payload)
     except json.JSONDecodeError as exc:
@@ -314,6 +364,31 @@ def query_gsi(jp_addr: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> list[dic
             f"GSI API returned unexpected payload type for {jp_addr!r}: {type(data).__name__}"
         )
     return data
+
+
+def _has_valid_geometry(feature: Any) -> bool:
+    """Return True if feature has finite in-range WGS84 coordinates."""
+    if not isinstance(feature, dict):
+        return False
+    geometry = feature.get("geometry")
+    coords = geometry.get("coordinates") if isinstance(geometry, dict) else None
+    if not isinstance(coords, list) or len(coords) < 2:
+        return False
+    raw_lon, raw_lat = coords[0], coords[1]
+    if (
+        isinstance(raw_lon, bool)
+        or isinstance(raw_lat, bool)
+        or not isinstance(raw_lon, (int, float))
+        or not isinstance(raw_lat, (int, float))
+    ):
+        return False
+    lon, lat = float(raw_lon), float(raw_lat)
+    return (
+        math.isfinite(lat)
+        and math.isfinite(lon)
+        and -90.0 <= lat <= 90.0
+        and -180.0 <= lon <= 180.0
+    )
 
 
 def _select_best_candidate(
@@ -328,19 +403,21 @@ def _select_best_candidate(
     query_nums = extract_address_numbers(query_jp)
     precision_rank = {
         "building_go": 4,
+        "lot_banchi_sub": 4,
         "lot_banchi": 3,
         "block_ban": 2,
         "chome": 1,
         "other": 0,
     }
 
-    def _score(feature: dict[str, Any]) -> tuple[int, int, int]:
+    def _score(feature: dict[str, Any]) -> tuple[int, int, int, int]:
+        valid_geom = 1 if _has_valid_geometry(feature) else 0
         props = feature.get("properties") if isinstance(feature, dict) else None
         title = str(props.get("title", "")) if isinstance(props, dict) else ""
         prefix_ok = 1 if (prefix and title.startswith(prefix)) else 0
         exact_nums = 1 if extract_address_numbers(title) == query_nums else 0
         prec = precision_rank[classify_gsi_precision(title)]
-        return (prefix_ok, exact_nums, prec)
+        return (valid_geom, prefix_ok, exact_nums, prec)
 
     return max(candidates, key=_score)
 
@@ -382,7 +459,11 @@ def _raise_severity(current: str, candidate: str) -> str:
     return candidate if SEVERITY_RANK[candidate] < SEVERITY_RANK[current] else current
 
 
-def detect_anomalies(matches: list[GeocodeMatch]) -> list[AnomalyRecord]:
+def detect_anomalies(
+    matches: list[GeocodeMatch],
+    *,
+    check_existing_coords: bool = False,
+) -> list[AnomalyRecord]:
     """Identify geocoding, address, co-location, and status anomalies for review."""
     colocated_groups: dict[tuple[float, float], list[GeocodeMatch]] = defaultdict(list)
     for match in matches:
@@ -523,6 +604,35 @@ def detect_anomalies(matches: list[GeocodeMatch]) -> list[AnomalyRecord]:
             )
             severity = _raise_severity(severity, "Low")
 
+        # 7. Existing CSV coordinates vs GSI-derived coordinates (when not overwriting CSV)
+        report_lat = match.final_lat
+        report_lon = match.final_lon
+        if check_existing_coords:
+            if match.existing_coord_error:
+                types.append("csv_coordinate_invalid")
+                details.append(match.existing_coord_error)
+                severity = _raise_severity(severity, "High")
+            elif match.existing_lat is not None and match.existing_lon is not None:
+                if (
+                    abs(match.existing_lat - match.final_lat) > COORD_DIFF_TOLERANCE_DEG
+                    or abs(match.existing_lon - match.final_lon) > COORD_DIFF_TOLERANCE_DEG
+                ):
+                    dist_m = _haversine_m(
+                        match.existing_lat,
+                        match.existing_lon,
+                        match.final_lat,
+                        match.final_lon,
+                    )
+                    types.append("csv_coordinate_differs_from_gsi")
+                    details.append(
+                        f"Existing CSV coordinates ({match.existing_lat:.6f}, {match.existing_lon:.6f}) "
+                        f"differ from GSI-derived ({match.final_lat:.6f}, {match.final_lon:.6f}) "
+                        f"by {dist_m:.2f} m."
+                    )
+                    severity = _raise_severity(severity, "Medium")
+                    report_lat = match.existing_lat
+                    report_lon = match.existing_lon
+
         if types:
             anomalies.append(
                 AnomalyRecord(
@@ -536,8 +646,8 @@ def detect_anomalies(matches: list[GeocodeMatch]) -> list[AnomalyRecord]:
                     jp_query=match.query_jp,
                     gsi_match_title=match.gsi_title,
                     gsi_precision=match.gsi_precision,
-                    latitude=match.final_lat,
-                    longitude=match.final_lon,
+                    latitude=report_lat,
+                    longitude=report_lon,
                     details=details,
                 )
             )
@@ -546,24 +656,64 @@ def detect_anomalies(matches: list[GeocodeMatch]) -> list[AnomalyRecord]:
     return anomalies
 
 
+def _default_file_mode() -> int:
+    """Return the process umask-adjusted default mode for newly created regular files."""
+    umask = os.umask(0o022)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Write bytes atomically while preserving existing permissions (or standard umask mode)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else _default_file_mode()
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_csv_atomic(path: Path, fieldnames: tuple[str, ...], rows: list[dict[str, str]]) -> None:
     """Write an RFC 4180 UTF-8 (no BOM, LF) CSV file atomically."""
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=list(fieldnames), lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
-    encoded = buf.getvalue().encode("utf-8")
+    _write_bytes_atomic(path, buf.getvalue().encode("utf-8"))
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
+
+def _parse_existing_coords(row: dict[str, str]) -> tuple[float | None, float | None, str | None]:
+    """Parse optional Latitude/Longitude columns already present in the input CSV."""
+    if "Latitude" not in row and "Longitude" not in row:
+        return None, None, None
+    raw_lat = row.get("Latitude", "").strip()
+    raw_lon = row.get("Longitude", "").strip()
+    if not raw_lat and not raw_lon:
+        return None, None, None
+    if not raw_lat or not raw_lon:
+        return None, None, (
+            f"Incomplete existing CSV coordinates: Latitude={raw_lat!r}, Longitude={raw_lon!r}."
+        )
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+    except ValueError:
+        return None, None, (
+            f"Non-numeric existing CSV coordinates: Latitude={raw_lat!r}, Longitude={raw_lon!r}."
+        )
+    if not (math.isfinite(lat) and math.isfinite(lon)) or not (
+        -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+    ):
+        return None, None, (
+            f"Out-of-range existing CSV coordinates: ({raw_lat!r}, {raw_lon!r})."
+        )
+    return lat, lon, None
 
 
 def _load_cached_responses(cache_path: Path) -> dict[str, list[dict[str, Any]]]:
@@ -592,20 +742,33 @@ def geocode_dataset(
     anomaly_only: bool = False,
     delay_s: float = DEFAULT_DELAY_S,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    retries: int = DEFAULT_RETRIES,
 ) -> tuple[list[GeocodeMatch], list[AnomalyRecord]]:
     """Geocode all rows in input_csv, optionally write updated CSV and anomaly.csv."""
     if not math.isfinite(delay_s) or delay_s < 0.0:
         raise ValueError(f"delay_s must be finite and >= 0 (got {delay_s!r}).")
     if not math.isfinite(timeout_s) or timeout_s <= 0.0:
         raise ValueError(f"timeout_s must be finite and > 0 (got {timeout_s!r}).")
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0 (got {retries!r}).")
+    if anomaly_only and output_csv is not None:
+        raise ValueError("--output cannot be combined with --anomaly-only.")
     if not input_csv.is_file():
         raise FileNotFoundError(f"Input CSV not found: {input_csv}")
 
-    with input_csv.open(encoding="utf-8", newline="") as handle:
+    with input_csv.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         if not reader.fieldnames or "Name" not in reader.fieldnames:
             raise ValueError(f"Input CSV missing required 'Name' header column: {input_csv}")
-        rows = list(reader)
+        expected_cols = len(reader.fieldnames)
+        rows: list[dict[str, str]] = []
+        for row_num, raw_row in enumerate(reader, start=2):
+            if None in raw_row or any(val is None for val in raw_row.values()):
+                raise ValueError(
+                    f"Row {row_num} in {input_csv} has a column count mismatch "
+                    f"(expected {expected_cols} columns)."
+                )
+            rows.append(raw_row)
 
     if not rows:
         raise ValueError(f"Input CSV contains no data rows: {input_csv}")
@@ -626,19 +789,26 @@ def geocode_dataset(
 
     for idx, row in enumerate(rows, start=2):
         name = row["Name"]
+        address = row.get("Address", "")
         raw_jp = JP_ADDRESSES[name]
         override = JP_ADDRESS_OVERRIDES.get(name)
-        query_jp = override[0] if override else raw_jp
-        override_reason = override[1] if override else None
+        if override:
+            trigger_substr, canonical_jp, reason = override
+            query_jp = canonical_jp
+            override_reason = reason if trigger_substr in address else None
+        else:
+            query_jp = raw_jp
+            override_reason = None
 
         if cached_responses is not None:
             if query_jp not in cached_responses:
                 raise KeyError(f"Cached JSON {from_cache_json} missing query {query_jp!r} for {name!r}.")
             candidates = cached_responses[query_jp]
+            session_cache[query_jp] = candidates
         elif query_jp in session_cache:
             candidates = session_cache[query_jp]
         else:
-            candidates = query_gsi(query_jp, timeout_s=timeout_s)
+            candidates = query_gsi(query_jp, timeout_s=timeout_s, retries=retries)
             session_cache[query_jp] = candidates
             if delay_s > 0.0 and idx - 1 < len(rows):
                 time.sleep(delay_s)
@@ -658,6 +828,7 @@ def geocode_dataset(
         delta_lat, delta_lon, offset_reason = offset if offset else (0.0, 0.0, None)
         final_lat = raw_lat + delta_lat
         final_lon = raw_lon + delta_lon
+        existing_lat, existing_lon, existing_coord_error = _parse_existing_coords(row)
 
         match = GeocodeMatch(
             row_num=idx,
@@ -665,7 +836,7 @@ def geocode_dataset(
             city=row.get("City", ""),
             ward=row.get("Ward", ""),
             status=row.get("Status", ""),
-            address=row.get("Address", ""),
+            address=address,
             raw_jp=raw_jp,
             query_jp=query_jp,
             raw_lat=raw_lat,
@@ -677,6 +848,9 @@ def geocode_dataset(
             candidate_count=len(candidates),
             override_reason=override_reason,
             offset_reason=offset_reason,
+            existing_lat=existing_lat,
+            existing_lon=existing_lon,
+            existing_coord_error=existing_coord_error,
         )
         matches.append(match)
 
@@ -688,7 +862,7 @@ def geocode_dataset(
                 "Ward": row.get("Ward", ""),
                 "Category": row.get("Category", ""),
                 "Status": row.get("Status", ""),
-                "Address": row.get("Address", ""),
+                "Address": address,
                 "Building_Floor": building_floor,
                 "Latitude": f"{final_lat:.6f}",
                 "Longitude": f"{final_lon:.6f}",
@@ -699,15 +873,11 @@ def geocode_dataset(
             }
         )
 
-    anomalies = detect_anomalies(matches)
+    anomalies = detect_anomalies(matches, check_existing_coords=(anomaly_only or dry_run))
 
     if save_cache_json is not None and not dry_run:
-        save_cache_json.parent.mkdir(parents=True, exist_ok=True)
-        cache_to_write = cached_responses if cached_responses is not None else session_cache
-        save_cache_json.write_text(
-            json.dumps(cache_to_write, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        cache_bytes = (json.dumps(session_cache, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _write_bytes_atomic(save_cache_json, cache_bytes)
 
     if not dry_run:
         if not anomaly_only:
@@ -784,6 +954,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help=f"HTTP timeout in seconds per GSI API request (default: {DEFAULT_TIMEOUT_S}).",
     )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRIES,
+        metavar="COUNT",
+        help=f"Retry count for transient GSI API errors (default: {DEFAULT_RETRIES}).",
+    )
     return parser
 
 
@@ -802,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
             anomaly_only=args.anomaly_only,
             delay_s=args.delay,
             timeout_s=args.timeout,
+            retries=args.retries,
         )
     except (
         RuntimeError,

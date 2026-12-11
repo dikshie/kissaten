@@ -80,6 +80,10 @@ def _is_valid_http_url(url: str) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
+    if ":" in parsed.netloc:
+        _, _, port_part = parsed.netloc.rpartition(":")
+        if not port_part.isdigit():
+            return False
     if port is not None and not (1 <= port <= 65535):
         return False
     if len(host) > 253:
@@ -200,7 +204,11 @@ def validate_csv(
         result.errors.append(f"File not found or not a regular file: {path}")
         return result
 
-    result.file_bytes = path.stat().st_size
+    try:
+        result.file_bytes = path.stat().st_size
+    except OSError as exc:
+        result.errors.append(f"Cannot stat file {path}: {exc}")
+        return result
 
     if result.file_bytes == 0:
         result.errors.append("File is empty (0 bytes).")
@@ -212,7 +220,11 @@ def validate_csv(
         )
         return result
 
-    raw_bytes = path.read_bytes()
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        result.errors.append(f"Cannot read file {path}: {exc}")
+        return result
     result.file_bytes = len(raw_bytes)
 
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
@@ -365,12 +377,13 @@ def validate_csv(
         if lat_valid and lon_valid and lat is not None and lon is not None:
             valid_points.append((row_num, name, lat, lon))
 
-        if "Website" in col_index:
-            website = row[col_index["Website"]]
-            if website and not _is_valid_http_url(website):
-                result.errors.append(
-                    f"Row {row_num} ({name}): invalid Website URL ({website!r})."
-                )
+        for url_col in ("Website", "Google_Maps_URL"):
+            if url_col in col_index:
+                url_val = row[col_index[url_col]]
+                if url_val and not _is_valid_http_url(url_val):
+                    result.errors.append(
+                        f"Row {row_num} ({name}): invalid {url_col} URL ({url_val!r})."
+                    )
 
     _detect_overlapping_pins(valid_points, min_pin_distance_m, result.errors)
 
