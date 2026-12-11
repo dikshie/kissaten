@@ -63,9 +63,9 @@ The CSV contains 13 columns (624 total cells including header — well within Go
 
 Each row in `anomaly.csv` includes `Row`, `Name`, `City`, `Ward`, `Severity`, `Anomaly_Type`, `Address`, `JP_Query`, `GSI_Match_Title`, `GSI_Precision`, `Latitude`, `Longitude`, a direct clickable `Google_Maps_URL`, and `Details`. Because `anomaly.csv` is also Google My Maps–compatible, you can either inspect rows in a spreadsheet via `Google_Maps_URL` or import `anomaly.csv` as a dedicated review layer in Google My Maps.
 
-## Archived Scripts
+## Local Utility Scripts
 
-All Python 3 (stdlib-only) scripts used to produce and verify this dataset are archived under [`scripts/`](scripts/):
+The Python 3 (stdlib-only) scripts used to produce and verify this dataset are archived locally under `scripts/` (ignored by git via `.gitignore`):
 
 ### 1. GSI Geocoder & Anomaly Detector (`scripts/geocode_gsi.py`)
 

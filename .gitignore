@@ -2,5 +2,6 @@
 .agents/
 .ruff_cache/
 __pycache__/
+*.py
 *.pyc
 .DS_Store
