@@ -3,7 +3,7 @@
 
 Checks encoding, RFC 4180 structure, Google My Maps size/cell limits,
 header safety, WGS84 coordinate validity, Tokyo/Yokohama regional bounds,
-duplicate stacked coordinates, required fields, and website URL syntax.
+stacked/overlapping pin distance, required fields, and website URL syntax.
 """
 
 from __future__ import annotations
@@ -26,13 +26,19 @@ MAX_CELLS = 20_000  # Safe total cell ceiling for My Maps imports
 MAX_HEADER_LEN = 64
 FORBIDDEN_HEADER_CHARS = set("<>|\\{}/")
 REQUIRED_COLUMNS = ("Name", "Address", "Latitude", "Longitude")
+DEFAULT_MIN_PIN_DISTANCE_M = 1.0  # Pins closer than 1 m overlap visually in My Maps
+EARTH_RADIUS_M = 6_371_000.0
 
 # Greater Tokyo 23-ku & Yokohama WGS84 bounding box
 REGION_LAT_MIN = 35.30
 REGION_LAT_MAX = 35.85
 REGION_LON_MIN = 139.45
 REGION_LON_MAX = 139.95
+
 DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+TLD_RE = re.compile(r"^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$")
+EXTRA_CONTROL_CHARS = frozenset({"\u0085", "\u2028", "\u2029", "\ufeff"})
 
 
 @dataclass
@@ -45,7 +51,6 @@ class ValidationResult:
     total_cells: int = 0
     file_bytes: int = 0
     errors: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -53,24 +58,38 @@ class ValidationResult:
 
 
 def _has_control_chars(value: str) -> bool:
-    """Return True if value contains embedded newlines or ASCII control characters."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    """Return True if value contains embedded newlines, control chars, or stray BOM."""
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F or ch in EXTRA_CONTROL_CHARS:
+            return True
+    return False
 
 
 def _is_valid_http_url(url: str) -> bool:
-    """Return True if url is a syntactically valid http(s) URL with no whitespace."""
-    if any(ch.isspace() for ch in url):
+    """Return True if url is a syntactically valid public http(s) URL."""
+    if any(ch.isspace() for ch in url) or _has_control_chars(url):
         return False
     try:
         parsed = urlparse(url)
         host = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme not in {"http", "https"} or not host:
         return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if len(host) > 253:
+        return False
     labels = host.split(".")
-    return len(labels) >= 2 and all(labels)
+    if len(labels) < 2:
+        return False
+    if not all(HOSTNAME_LABEL_RE.match(label) for label in labels):
+        return False
+    return bool(TLD_RE.match(labels[-1]))
 
 
 def _parse_coordinate(raw: str, label: str, row_num: int, errors: list[str]) -> float | None:
@@ -85,16 +104,103 @@ def _parse_coordinate(raw: str, label: str, row_num: int, errors: list[str]) -> 
     return value
 
 
-def validate_csv(path: Path, *, check_region_bounds: bool = True) -> ValidationResult:
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in meters between two WGS84 points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    return 2.0 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _detect_overlapping_pins(
+    points: list[tuple[int, str, float, float]],
+    min_distance_m: float,
+    errors: list[str],
+) -> None:
+    """Flag exact duplicate coordinates or pairs closer than min_distance_m."""
+    exact_map: dict[tuple[float, float], list[tuple[int, str]]] = defaultdict(list)
+    for row_num, name, lat, lon in points:
+        exact_map[(lat, lon)].append((row_num, name))
+
+    for (lat_val, lon_val), entries in sorted(exact_map.items()):
+        if len(entries) > 1:
+            joined = ", ".join(f"row {r} ({n})" for r, n in entries)
+            errors.append(
+                f"Duplicate stacked coordinates ({lat_val:.6f}, {lon_val:.6f}): {joined}."
+            )
+
+    if min_distance_m <= 0.0 or len(points) < 2:
+        return
+
+    # 3D ECEF spatial hash: chord distance <= great-circle distance, so any pair
+    # within min_distance_m is guaranteed to fall within a 3x3x3 neighbor cell
+    # anywhere on Earth (including poles and the antimeridian).
+    cell_m = max(min_distance_m, 1e-6)
+    grid: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+    for idx, (_, _, lat, lon) in enumerate(points):
+        phi = math.radians(lat)
+        lam = math.radians(lon)
+        cos_phi = math.cos(phi)
+        x = EARTH_RADIUS_M * cos_phi * math.cos(lam)
+        y = EARTH_RADIUS_M * cos_phi * math.sin(lam)
+        z = EARTH_RADIUS_M * math.sin(phi)
+        grid[(math.floor(x / cell_m), math.floor(y / cell_m), math.floor(z / cell_m))].append(idx)
+
+    close_pairs: dict[tuple[int, int], tuple[int, str, int, str, float]] = {}
+    for (gx, gy, gz), bucket in grid.items():
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    neighbors = grid.get((gx + dx, gy + dy, gz + dz))
+                    if not neighbors:
+                        continue
+                    for i in bucket:
+                        for j in neighbors:
+                            if j <= i:
+                                continue
+                            pair = (i, j)
+                            if pair in close_pairs:
+                                continue
+                            r1, n1, lat1, lon1 = points[i]
+                            r2, n2, lat2, lon2 = points[j]
+                            if lat1 == lat2 and lon1 == lon2:
+                                continue  # Already reported as exact duplicate
+                            dist = _haversine_m(lat1, lon1, lat2, lon2)
+                            if dist < min_distance_m:
+                                close_pairs[pair] = (r1, n1, r2, n2, dist)
+
+    for r1, n1, r2, n2, dist in sorted(close_pairs.values(), key=lambda item: (item[0], item[2])):
+        errors.append(
+            f"Overlapping pins too close ({dist:.2f} m < {min_distance_m:.2f} m): "
+            f"row {r1} ({n1}) and row {r2} ({n2})."
+        )
+
+
+def validate_csv(
+    path: Path,
+    *,
+    check_region_bounds: bool = True,
+    min_pin_distance_m: float = DEFAULT_MIN_PIN_DISTANCE_M,
+) -> ValidationResult:
     """Validate a CSV file against Google My Maps compatibility rules."""
     result = ValidationResult(path=path)
+
+    if not math.isfinite(min_pin_distance_m) or min_pin_distance_m < 0.0:
+        result.errors.append(
+            f"min_pin_distance_m must be a finite non-negative number (got {min_pin_distance_m!r})."
+        )
+        return result
 
     if not path.is_file():
         result.errors.append(f"File not found or not a regular file: {path}")
         return result
 
-    raw_bytes = path.read_bytes()
-    result.file_bytes = len(raw_bytes)
+    result.file_bytes = path.stat().st_size
 
     if result.file_bytes == 0:
         result.errors.append("File is empty (0 bytes).")
@@ -104,6 +210,10 @@ def validate_csv(path: Path, *, check_region_bounds: bool = True) -> ValidationR
         result.errors.append(
             f"File size {result.file_bytes:,} bytes exceeds Google My Maps 40 MB limit."
         )
+        return result
+
+    raw_bytes = path.read_bytes()
+    result.file_bytes = len(raw_bytes)
 
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
         result.errors.append("File starts with a UTF-8 BOM (\\xef\\xbb\\xbf); use UTF-8 without BOM.")
@@ -184,8 +294,11 @@ def validate_csv(path: Path, *, check_region_bounds: bool = True) -> ValidationR
         result.errors.append(f"Missing required column(s): {', '.join(missing_required)}.")
         return result
 
-    col_index = {name: idx for idx, name in enumerate(headers)}
-    coord_map: dict[tuple[float, float], list[tuple[int, str]]] = defaultdict(list)
+    col_index: dict[str, int] = {}
+    for idx, name in enumerate(headers):
+        col_index.setdefault(name, idx)
+
+    valid_points: list[tuple[int, str, float, float]] = []
 
     for row_num, row in enumerate(data_rows, start=2):
         if len(row) != result.column_count:
@@ -210,31 +323,47 @@ def validate_csv(path: Path, *, check_region_bounds: bool = True) -> ValidationR
         lat = _parse_coordinate(row[col_index["Latitude"]], "Latitude", row_num, result.errors)
         lon = _parse_coordinate(row[col_index["Longitude"]], "Longitude", row_num, result.errors)
 
-        if lat is not None and lon is not None:
+        lat_valid = False
+        lon_valid = False
+        if lat is not None:
             if not (-90.0 <= lat <= 90.0):
-                result.errors.append(f"Row {row_num} ({name}): Latitude {lat} out of WGS84 range [-90, 90].")
+                result.errors.append(
+                    f"Row {row_num} ({name}): Latitude {lat} out of WGS84 range [-90, 90]."
+                )
+            else:
+                lat_valid = True
+                if check_region_bounds:
+                    if not (REGION_LAT_MIN <= lat <= REGION_LAT_MAX):
+                        result.errors.append(
+                            f"Row {row_num} ({name}): Latitude {lat:.6f} outside Tokyo/Yokohama "
+                            f"bounds [{REGION_LAT_MIN}-{REGION_LAT_MAX}]."
+                        )
+                    if "City" in col_index:
+                        city = row[col_index["City"]].lower()
+                        if "tokyo" in city and lat < 35.50:
+                            result.errors.append(
+                                f"Row {row_num} ({name}): Tokyo venue latitude {lat:.6f} looks too far south."
+                            )
+                        elif "yokohama" in city and lat > 35.60:
+                            result.errors.append(
+                                f"Row {row_num} ({name}): Yokohama venue latitude {lat:.6f} looks too far north."
+                            )
+
+        if lon is not None:
             if not (-180.0 <= lon <= 180.0):
-                result.errors.append(f"Row {row_num} ({name}): Longitude {lon} out of WGS84 range [-180, 180].")
-
-            if check_region_bounds:
-                if not (REGION_LAT_MIN <= lat <= REGION_LAT_MAX and REGION_LON_MIN <= lon <= REGION_LON_MAX):
+                result.errors.append(
+                    f"Row {row_num} ({name}): Longitude {lon} out of WGS84 range [-180, 180]."
+                )
+            else:
+                lon_valid = True
+                if check_region_bounds and not (REGION_LON_MIN <= lon <= REGION_LON_MAX):
                     result.errors.append(
-                        f"Row {row_num} ({name}): ({lat:.6f}, {lon:.6f}) outside Tokyo/Yokohama bounds "
-                        f"[{REGION_LAT_MIN}-{REGION_LAT_MAX}, {REGION_LON_MIN}-{REGION_LON_MAX}]."
+                        f"Row {row_num} ({name}): Longitude {lon:.6f} outside Tokyo/Yokohama "
+                        f"bounds [{REGION_LON_MIN}-{REGION_LON_MAX}]."
                     )
-                if "City" in col_index:
-                    city = row[col_index["City"]].lower()
-                    if "tokyo" in city and lat < 35.50:
-                        result.errors.append(
-                            f"Row {row_num} ({name}): Tokyo venue latitude {lat:.6f} looks too far south."
-                        )
-                    elif "yokohama" in city and lat > 35.60:
-                        result.errors.append(
-                            f"Row {row_num} ({name}): Yokohama venue latitude {lat:.6f} looks too far north."
-                        )
 
-            coord_key = (round(lat, 6), round(lon, 6))
-            coord_map[coord_key].append((row_num, name))
+        if lat_valid and lon_valid and lat is not None and lon is not None:
+            valid_points.append((row_num, name, lat, lon))
 
         if "Website" in col_index:
             website = row[col_index["Website"]]
@@ -243,13 +372,7 @@ def validate_csv(path: Path, *, check_region_bounds: bool = True) -> ValidationR
                     f"Row {row_num} ({name}): invalid Website URL ({website!r})."
                 )
 
-    # Detect exact duplicate coordinates (stacked pins in Google My Maps)
-    for (lat_val, lon_val), entries in sorted(coord_map.items()):
-        if len(entries) > 1:
-            joined = ", ".join(f"row {r} ({n})" for r, n in entries)
-            result.errors.append(
-                f"Duplicate stacked coordinates ({lat_val:.6f}, {lon_val:.6f}): {joined}."
-            )
+    _detect_overlapping_pins(valid_points, min_pin_distance_m, result.errors)
 
     return result
 
@@ -264,6 +387,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check global WGS84 bounds only (skip Tokyo/Yokohama regional bounding box check).",
     )
+    parser.add_argument(
+        "--min-pin-distance",
+        type=float,
+        default=DEFAULT_MIN_PIN_DISTANCE_M,
+        metavar="METERS",
+        help=(
+            f"Minimum allowed distance in meters between distinct pins "
+            f"(default: {DEFAULT_MIN_PIN_DISTANCE_M}; use 0 for exact duplicates only)."
+        ),
+    )
     return parser
 
 
@@ -271,15 +404,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    result = validate_csv(args.csv_file, check_region_bounds=not args.global_bounds)
+    result = validate_csv(
+        args.csv_file,
+        check_region_bounds=not args.global_bounds,
+        min_pin_distance_m=args.min_pin_distance,
+    )
 
     if result.ok:
         print(
             f"PASS: {result.path} — {result.row_count} rows, {result.column_count} columns, "
             f"{result.total_cells} cells, {result.file_bytes:,} bytes, 0 errors."
         )
-        for warning in result.warnings:
-            print(f"WARNING: {warning}", file=sys.stderr)
         return 0
 
     print(

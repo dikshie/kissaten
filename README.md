@@ -65,4 +65,4 @@ Or with any Python 3.10+ interpreter:
 python3 scripts/validate_gmaps_csv.py tokyo_yokohama_jazz_kissa-v3.csv
 ```
 
-Use `--global-bounds` to reuse the validator on CSV files outside Tokyo/Yokohama.
+Use `--global-bounds` to reuse the validator on CSV files outside Tokyo/Yokohama, and `--min-pin-distance METERS` (default `1.0`) to adjust the minimum separation threshold for overlapping pins.
